@@ -1,0 +1,114 @@
+name: Check alpha diversity grouping and end-to-end timings
+on:
+  push:
+    branches: ['verify/group-counts-81c2f70']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['2.3.3', '3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      NUMBA_NUM_THREADS: 2
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 81c2f704120924a767c99cf82a4f131f0eafc3fb
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          enable-cache: false
+      - name: Inspect exact revision and install test dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = 81c2f704120924a767c99cf82a4f131f0eafc3fb
+          test "$(git rev-parse HEAD^)" = c4d3d9a3f92a1a746487f3ac386b9828abf452ed
+          git diff --stat HEAD^
+          git diff --check HEAD^ HEAD
+          uv pip install --system -e '.[diversity,parasail,rpack]' 'pytest>=9,!=9.1' 'pandas==${{ matrix.pandas }}' ruff
+      - name: Compare public results, custom metric inputs and complete calls
+        run: |
+          python -u - <<'PY'
+          import os, platform, subprocess, statistics, timeit, warnings
+          import numpy as np, pandas as pd, scirpy as ir, anndata as ad
+          from pathlib import Path
+          import scirpy.tl._diversity as div
+          from scirpy.tests.util import _make_adata
+          p='src/scirpy/tl/_diversity.py'
+          assert Path(div.__file__).resolve()==Path(p).resolve()
+          ns=vars(div).copy()
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+p]),'original.py','exec'),ns)
+          methods=[ns['alpha_diversity'],ir.tl.alpha_diversity]
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,ir.__version__,ad.__version__)
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          rng=np.random.default_rng(790)
+          def check(data):
+              records=[]
+              for fn in methods:
+                  inputs=[]
+                  def record(x):
+                      inputs.append((str(x.dtype),tuple(x.tolist())))
+                      return len(x)
+                  records.append(fn(data,'group',metric=record,inplace=False))
+                  records.append(inputs)
+                  for metric in ('normalized_shannon_entropy','D50','DXX'):
+                      records.append(fn(data,'group',metric=metric,percentage=37,inplace=False))
+              for i,(x,y) in enumerate(zip(records[:5],records[5:],strict=True)):
+                  if i==1: assert x==y
+                  else: pd.testing.assert_frame_equal(x,y,check_exact=True)
+          nchecks=0
+          for n in [1,9,101,500]:
+              for kind in ('str','category','int','date','float','ordered','string'):
+                  for rep in range(3):
+                      g=rng.integers(0,8,n)
+                      if kind in ('category','ordered'): g=pd.Categorical(g,categories=list(range(9))[::-1],ordered=kind=='ordered')
+                      if kind=='date': g=pd.to_datetime(g,unit='D')
+                      if kind=='float': g=g/3
+                      if kind in ('str','string'): g=pd.array(['g'+str(i) for i in g],dtype='object' if kind=='str' else 'string')
+                      obs=pd.DataFrame(dict(group=g,clone_id=rng.choice(['a','b','c','d','nan',None],n)))
+                      if rep: obs.loc[::3,'group']=None
+                      if rep==2: obs['clone_id']=pd.Categorical(obs.clone_id,categories=['d','b','c','a','e'])
+                      obs.index=obs.index.astype(str)
+                      check(ad.AnnData(obs=obs))
+                      nchecks+=1
+          print('CONTROL',nchecks,'AnnData group and label cases, 4 metrics')
+          for mu in [False,True]:
+              data=_make_adata(pd.DataFrame(dict(group=['b','a','b','c','a',None],clone_id=['1','1','2','nan','1','2'])),mu)
+              check(data)
+              for i,fn in enumerate(methods): fn(data,'group',inplace=True,key_added='test'+str(i))
+              prefix='airr:' if mu else ''
+              pd.testing.assert_series_equal(data.obs[prefix+'test0'],data.obs[prefix+'test1'],check_names=False,check_exact=True)
+          print('CONTROL AnnData and MuData including inplace matched')
+          for n,g in [(1000,2),(30000,20),(30000,200),(30000,1000)]:
+              ids=rng.integers(0,g,n)
+              clones=rng.integers(0,500,n).astype(str)
+              for kind in ('object','category'):
+                  obs=pd.DataFrame(dict(group=pd.array(['s'+str(i) for i in ids],dtype=kind),clone_id=clones),index=np.arange(n).astype(str))
+                  data=ad.AnnData(obs=obs)
+                  def run(fn):
+                      return fn(data,'group',inplace=False)
+                  pd.testing.assert_frame_equal(*map(run,methods),check_exact=True)
+                  timings=[[],[]]
+                  for order in [(0,1),(1,0)]*4:
+                      for k in order:timings[k].append(timeit.timeit(lambda:run(methods[k]),number=1)*1000)
+                  a,b=map(statistics.median,timings)
+                  print('RESULT',kind,n,g,'ms',round(a,3),round(b,3),'ratio',round(a/b,3),'wins',sum(x>y for x,y in zip(*timings)))
+          PY
+      - name: Project tool tests
+        if: always()
+        run: python -m pytest -q --tb=short src/scirpy/tests/test_tools.py
+      - name: Lint changed modules
+        if: always()
+        run: |
+          ruff check src/scirpy/{tl/_diversity,tests/test_tools}.py
+          ruff format --check src/scirpy/{tl/_diversity,tests/test_tools}.py
