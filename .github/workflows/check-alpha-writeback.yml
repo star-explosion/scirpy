@@ -1,0 +1,131 @@
+name: Check alpha diversity from raw 10x data and partially overlapping modalities
+on:
+  push:
+    branches: ['verify/alpha-writeback-81c2f70']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['2.3.3', '3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      NUMBA_NUM_THREADS: 2
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 81c2f704120924a767c99cf82a4f131f0eafc3fb
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          enable-cache: false
+      - name: Inspect exact revision and install test dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = 81c2f704120924a767c99cf82a4f131f0eafc3fb
+          test "$(git rev-parse HEAD^)" = c4d3d9a3f92a1a746487f3ac386b9828abf452ed
+          git diff --stat HEAD^
+          git diff --check HEAD^ HEAD
+          uv pip install --system -e '.[diversity,parasail,rpack]' 'pytest>=9,!=9.1' 'pandas==${{ matrix.pandas }}' ruff
+      - name: Rebuild clonotypes, compare fresh writes and verify entropy by cell
+        run: |
+          python -u - <<'PY'
+          import os, platform, subprocess, statistics, timeit, warnings
+          import numpy as np, pandas as pd, scirpy as ir, anndata as ad
+          from pathlib import Path
+          import scirpy.tl._diversity as div
+          from scirpy.tests.util import _make_adata
+          p='src/scirpy/tl/_diversity.py'
+          assert Path(div.__file__).resolve()==Path(p).resolve()
+          ns=vars(div).copy()
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+p]),'original.py','exec'),ns)
+          methods=[ns['alpha_diversity'],ir.tl.alpha_diversity]
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,ir.__version__,ad.__version__)
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          import math, time, gc, collections, mudata
+          assert methods[1] is div.alpha_diversity
+          print('ENV mudata',mudata.__version__)
+          td=Path('src/scirpy/tests/data')
+          def verify(data,tag,g):
+              multi=isinstance(data,mudata.MuData)
+              airr=data['airr'] if multi else data
+              def fetch(c):
+                  source=data.obs if c in data.obs else airr.obs
+                  return source[c].reindex(data.obs_names)
+              gr,cl=fetch(g),fetch('clone_id')
+              groups=collections.defaultdict(collections.Counter)
+              for label,clone in zip(gr,cl,strict=True):
+                  if pd.notna(label) and pd.notna(clone) and clone not in ('nan','NaN','None','','N/A'):
+                      groups[label][clone]+=1
+              assert len(groups)>1
+              def entropy(ct):
+                  if len(ct)==1:return 0.
+                  n=sum(ct.values())
+                  return -math.fsum(v/n*math.log(v/n) for v in ct.values())/math.log(len(ct))
+              expected={k:entropy(ct) for k,ct in groups.items()}
+              labels=sorted(groups)
+              want=np.array([expected.get(label,np.nan) if pd.notna(label) else np.nan for label in gr])
+              print('INPUT',tag,g,len(data.obs),len(airr.obs),len(groups),sum(map(len,groups.values())),sum(sum(c.values()) for c in groups.values()),'missing writes',np.isnan(want).sum())
+              def call(i,key):
+                  assert methods[i](data,g,key_added=key) is None
+              for met,opt in [('normalized_shannon_entropy',{}),('D50',{}),('DXX',{'percentage':37})]:
+                  a,b=[f(data,g,inplace=False,metric=met,**opt) for f in methods]
+                  pd.testing.assert_frame_equal(a,b,check_exact=True)
+                  assert list(b.index)==labels
+                  if met=='normalized_shannon_entropy':
+                      np.testing.assert_allclose(b.iloc[:,0],[expected[x] for x in labels],rtol=1e-12,atol=1e-14)
+              def inspect(key):
+                  s=airr.obs[key]
+                  ai=data.obs_names.get_indexer(airr.obs_names)
+                  assert np.all(ai>=0)
+                  np.testing.assert_allclose(np.asarray(s.astype('float64')),want[ai],rtol=1e-12,atol=1e-14,equal_nan=True)
+                  if multi:
+                      outer=data.obs['airr:'+key]
+                      np.testing.assert_allclose(np.asarray(outer.astype('float64')),want,rtol=1e-12,atol=1e-14,equal_nan=True)
+                      return (s.copy(),outer.copy())
+                  return (s.copy(),)
+              stable=None
+              times=[[],[]]
+              for r in range(-2,12):
+                  for k in ([0,1] if r%2==0 else [1,0]):
+                      key='audit_alpha'
+                      if key in airr.obs:
+                          del airr.obs[key]
+                          if multi:del data.obs['airr:'+key]
+                      start=time.perf_counter_ns()
+                      call(k,key)
+                      ms=(time.perf_counter_ns()-start)/1e6
+                      actual=inspect(key)
+                      if stable is None:stable=actual
+                      for s,x in zip(stable,actual,strict=True):
+                          pd.testing.assert_series_equal(s,x,check_exact=True)
+                      if r>=0:times[k].append(ms)
+              a,b=map(statistics.median,times)
+              print('RESULT',tag,g,'ms',round(a,4),round(b,4),'ratio',round(a/b,3),'wins',sum(x>y for x,y in zip(*times)))
+              print('CHECK',tag,g,'28 fresh writes agree; counts and entropy checked independently; D50 and DXX agree')
+          for tag,file in [('Wu','wu2020_200.h5mu'),('PBMC','10x/vdj_nextgem_hs_pbmc3_t_filtered_contig_annotations.csv.gz'),('B_cells','10x/sc5p_v2_hs_melanoma_10k_b_filtered_contig_annotations.csv.gz')]:
+              data=ir.io.read_h5mu(td/file) if tag=='Wu' else ir.io.read_10x_vdj(td/file)
+              ir.tl.chain_qc(data)
+              ir.pp.ir_dist(data)
+              ir.tl.define_clonotypes(data,n_jobs=1)
+              if tag=='Wu':
+                  assert len(data.obs)==200 and len(data['airr'].obs)==150
+                  print('CHECK MuData global and AIRR rows',len(data.obs),len(data['airr'].obs),'sample sources',[k for k in list(data.obs)+list(data['airr'].obs) if 'sample' in k])
+                  verify(data,tag,'sample')
+              else:
+                  data.obs['primary_v']=ir.get.airr(data,'v_call',chain='VDJ_1')
+                  verify(data,tag,'primary_v')
+              verify(data,tag,'chain_pairing')
+          PY
+      - name: Run both workflow and tools tests
+        if: always()
+        run: python -m pytest -q --tb=short src/scirpy/tests/test_workflow.py src/scirpy/tests/test_tools.py
