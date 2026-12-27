@@ -106,14 +106,13 @@ def alpha_diversity(
     params = DataHandler(adata, airr_mod)
     ir_obs = params.get_obs([target_col, groupby])
     ir_obs = ir_obs.loc[~_is_na(ir_obs[target_col]), :]
-    clono_counts = ir_obs.groupby([groupby, target_col], observed=True).size().reset_index(name="count")
+    clono_counts = ir_obs.groupby([groupby, target_col], observed=True).size()
+    group_indices = clono_counts.groupby(level=0, observed=True, sort=False).indices
+    counts = clono_counts.to_numpy()
 
     diversity = {}
-    for k in sorted(ir_obs[groupby].dropna().unique()):
-        tmp_counts = cast(
-            np.ndarray,
-            cast(pd.Series, clono_counts.loc[clono_counts[groupby] == k, "count"]).values,
-        )
+    for k in sorted(group_indices):
+        tmp_counts = counts[group_indices[k]]
 
         if isinstance(metric, str):
             if metric == "normalized_shannon_entropy":
