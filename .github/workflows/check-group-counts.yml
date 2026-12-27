@@ -1,0 +1,127 @@
+name: Check alpha diversity on bundled observation tables
+on:
+  push:
+    branches: ['verify/obs-tables-81c2f70']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['2.3.3', '3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      NUMBA_NUM_THREADS: 2
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 81c2f704120924a767c99cf82a4f131f0eafc3fb
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          enable-cache: false
+      - name: Inspect exact revision and install test dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = 81c2f704120924a767c99cf82a4f131f0eafc3fb
+          test "$(git rev-parse HEAD^)" = c4d3d9a3f92a1a746487f3ac386b9828abf452ed
+          git diff --stat HEAD^
+          git diff --check HEAD^ HEAD
+          uv pip install --system -e '.[diversity,parasail,rpack]' 'pytest>=9,!=9.1' 'pandas==${{ matrix.pandas }}' ruff
+      - name: Measure alpha diversity on stored observations and verify missing groups
+        run: |
+          python -u - <<'PY'
+          import os, platform, subprocess, statistics, timeit, warnings
+          import numpy as np, pandas as pd, scirpy as ir, anndata as ad
+          from pathlib import Path
+          import scirpy.tl._diversity as div
+          from scirpy.tests.util import _make_adata
+          p='src/scirpy/tl/_diversity.py'
+          assert Path(div.__file__).resolve()==Path(p).resolve()
+          ns=vars(div).copy()
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+p]),'original.py','exec'),ns)
+          methods=[ns['alpha_diversity'],ir.tl.alpha_diversity]
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,ir.__version__,ad.__version__)
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          rng=np.random.default_rng(790)
+          def check(data):
+              records=[]
+              for fn in methods:
+                  inputs=[]
+                  def record(x):
+                      inputs.append((str(x.dtype),tuple(x.tolist())))
+                      return len(x)
+                  records.append(fn(data,'group',metric=record,inplace=False))
+                  records.append(inputs)
+                  for metric in ('normalized_shannon_entropy','D50','DXX'):
+                      records.append(fn(data,'group',metric=metric,percentage=37,inplace=False))
+              for i,(x,y) in enumerate(zip(records[:5],records[5:],strict=True)):
+                  if i==1: assert x==y
+                  else: pd.testing.assert_frame_equal(x,y,check_exact=True)
+          import tracemalloc, gc
+          for kind in ('object','category','string','Int64'):
+              for n in (0,1,19):
+                  for col in ('group','clone_id'):
+                      obs=pd.DataFrame(dict(group=pd.array([1]*n,dtype=kind),clone_id=['x']*n))
+                      obs[col]=obs[col].mask([True]*n) if n else obs[col]
+                      obs.index=obs.index.astype(str)
+                      check(ad.AnnData(obs=obs))
+          print('CONTROL empty tables, all missing labels or groups')
+          testdir=Path('src/scirpy/tests/data')
+          def bench(tag,obs,g,t):
+              frame=obs[[g,t]].copy()
+              frame.columns=['group','clone_id']
+              frame.index=frame.index.astype(str)
+              data=ad.AnnData(obs=frame)
+              check(data)
+              def call(i):
+                  return methods[i](data,'group',inplace=False)
+              x=call(0)
+              pd.testing.assert_frame_equal(x,call(1),check_exact=True)
+              times=[[],[]]
+              for order in [(0,1),(1,0)]*6:
+                  for i in order:times[i].append(timeit.timeit(lambda:call(i),number=3)*1000/3)
+              a,b=map(statistics.median,times)
+              peaks=[]
+              for i in range(2):
+                  gc.collect()
+                  tracemalloc.start()
+                  call(i)
+                  peaks.append(tracemalloc.get_traced_memory()[1])
+                  tracemalloc.stop()
+              print('RESULT',tag,g,t,str(frame.group.dtype),len(frame),len(x),'ms',round(a,4),round(b,4),'ratio',round(a/b,3),'wins',sum(x>y for x,y in zip(*times)),'peak B',peaks)
+          for path in sorted((testdir/'test_workflow').glob('*.pd'+pd.__version__[0]+'.pkl.gz')):
+              obs=pd.read_pickle(path)
+              print('INPUT',path.name,len(obs),list(obs.columns)[:24])
+              target=next((k for k in ('clone_id','clonotype','cc_aa_alignment','cc_aa_identity','cc_aa_alignment_same_v') if k in obs),None)
+              if target is not None:
+                  for g in ('patient','sample','source','tissue','cell_type','chain_pairing','receptor_subtype'):
+                      if g in obs and obs[g].nunique()>1:bench(path.name,obs,g,target)
+          path=testdir/'wu2020_200_v0_11.h5ad'
+          data=ad.read_h5ad(path,backed='r')
+          obs=data.obs
+          print('INPUT',path.name,len(obs),list(obs.columns)[:32])
+          if 'clone_id' in obs:
+              for g in ('patient','sample','source','tissue','cell_type','chain_pairing','receptor_subtype'):
+                  if g in obs and obs[g].nunique()>1:bench(path.name,obs,g,'clone_id')
+          data.file.close()
+          for path in sorted((testdir/'10x').glob('*.csv.gz')):
+              obs=pd.read_csv(path)
+              print('INPUT',path.name,len(obs),list(obs.columns))
+              if 'raw_clonotype_id' in obs:
+                  for g in ('chain','v_gene'):
+                      if g in obs and obs[g].nunique()>1:bench('raw rows '+path.name,obs,g,'raw_clonotype_id')
+          PY
+      - name: Run regression test against the parent
+        if: always()
+        run: |
+          git restore --source=HEAD^ -- src/scirpy/tl/_diversity.py
+          python -m pytest -q --tb=short src/scirpy/tests/test_tools.py -k alpha_diversity
