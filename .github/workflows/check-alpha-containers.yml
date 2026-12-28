@@ -1,0 +1,145 @@
+name: Check alpha diversity grouping with optional table containers and warning fixes
+on:
+  push:
+    branches: ['verify/alpha-container-check-81c2f70']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      NUMBA_NUM_THREADS: 2
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 81c2f704120924a767c99cf82a4f131f0eafc3fb
+          fetch-depth: 60
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          enable-cache: false
+      - name: Verify distinct revisions and test candidate plus two peer changes in all orders
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 81c2f704120924a767c99cf82a4f131f0eafc3fb
+          test "$(git rev-parse HEAD^)" = c4d3d9a3f92a1a746487f3ac386b9828abf452ed
+          git diff --check HEAD^ HEAD
+          git fetch --no-tags --depth=60 https://github.com/scverse/scirpy.git refs/pull/786/head:refs/check/786 refs/pull/790/head:refs/check/790 refs/pull/714/head:refs/check/714
+          git config user.name "Local integration check"
+          git config user.email "check@example.invalid"
+          python -u - <<'PY'
+          import subprocess as sp,itertools
+          def git(*args):
+              return sp.check_output(['git',*args],text=True).strip()
+          head=git('rev-parse','HEAD')
+          base=git('rev-parse','HEAD^')
+          edits={'candidate':head,'786':'9ed326b0b5a801d49e83d702eed52cc3f797cf2a','790':'a05e14571f34ab2175568cac3207eada49900148'}
+          for k,ref in edits.items():
+              assert git('rev-parse',ref+'^')==base
+              if k!='candidate':
+                  assert git('rev-parse','refs/check/'+k)==ref
+              print('INPUT',k,ref)
+          old=git('rev-parse','refs/check/714')
+          assert old=='9d73999a305bc6d82ffe5a9c4602185da2840bb9'
+          assert git('merge-base',head,old)=='998c66a4338f4a5413d5e03dbc46d0dc048db574'
+          for label,left in [('main',base),('candidate',head)]:
+              p=sp.run(['git','merge-tree','--write-tree','--name-only',left,old],capture_output=True,text=True)
+              assert p.returncode in (0,1),p.stderr
+              conflicts=p.stdout.partition('\n')[2].split('\n\n')[0].splitlines() if p.returncode else []
+              print('CONTROL #714',label,'conflict paths',conflicts)
+          results=set()
+          for x,y,z in itertools.permutations(edits):
+              first=git('merge-tree','--write-tree',edits[x],edits[y])
+              combined=git('commit-tree',first,'-p',edits[x],'-p',edits[y],'-m','Local comparison only')
+              tree=git('merge-tree','--write-tree',combined,edits[z])
+              print('MATCH',x,y,z,tree)
+              results.add(tree)
+          assert len(results)==1
+          merged=results.pop()
+          assert git('rev-parse',merged+':src/scirpy/tl/_diversity.py')==git('rev-parse','HEAD:src/scirpy/tl/_diversity.py')
+          git('restore','--source='+merged,'--staged','--worktree','--','.')
+          assert git('write-tree')==merged
+          PY
+          git diff --stat --cached
+      - name: Install the joint test dependencies
+        run: |
+          uv pip install --system -e '.[diversity,parasail,rpack,spatial]' 'pytest>=9,!=9.1'
+          uv pip check --system
+      - name: Check ordered groups, metric inputs and in-place writes across containers
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import importlib.metadata as meta, itertools, math, subprocess
+          import numpy as np, pandas as pd, anndata as ad, mudata as md
+          import scirpy as ir, scirpy.tl._diversity as div
+          from spatialdata import SpatialData
+          from scirpy.util import DataHandler
+          path='src/scirpy/tl/_diversity.py'
+          assert Path(div.__file__).resolve()==Path(path).resolve()
+          ns=vars(div).copy()
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+path]),'original.py','exec'),ns)
+          print('ENV', {p:meta.version(p) for p in ['pandas','anndata','mudata','spatialdata','scirpy','numpy']})
+          groups=['B','A','B','A','A',None,'D','B','B','B','A','D']
+          ids=['x','y','y','x','x','z',None,'z','z','y','N/A','']
+          index=[f'row{(i*7)%13}' for i in range(len(ids))]
+          expected=[[2,1],[1,2,2]]
+          entropy=[-sum((i/sum(v))*math.log(i/sum(v)) for i in v)/math.log(len(v)) for v in expected]
+          def make(mode,typ,seed):
+              labels=pd.Categorical(groups,categories=list('DBCA')) if typ=='category' else pd.array(groups,dtype=typ)
+              frame=pd.DataFrame({'group':labels,'clone_id':ids},index=index).sample(frac=1,random_state=seed)
+              table=ad.AnnData(obs=frame.copy())
+              if mode=='ann':return table,table,None
+              if mode=='mu':
+                  data=md.MuData({'airr':table})
+                  return data,data['airr'],None
+              key='adata' if mode=='spatial' else 'query'
+              other=ad.AnnData(obs=frame.copy())
+              data=SpatialData(tables={key:table,'untouched':other})
+              return (data if mode=='spatial' else DataHandler(data,table_key=key)),data.tables[key],data.tables['untouched']
+          for mode in ['ann','mu','spatial','named']:
+              cases=0
+              for typ,seed in itertools.product(['category','object','string'],[17,29,73]):
+                  snapshots=[]
+                  for method in (ns['alpha_diversity'],ir.tl.alpha_diversity):
+                      obj,table,other=make(mode,typ,seed)
+                      original=table.obs.copy(deep=True)
+                      seen=[]
+                      def metric(a):
+                          seen.append(a.tolist())
+                          return a[0]
+                      stat=method(obj,'group',metric=metric,inplace=False)
+                      assert stat.index.tolist()==['A','B'] and seen==expected,(typ,seed,stat,seen)
+                      assert stat.iloc[:,0].tolist()==[2,1]
+                      frames=[stat]
+                      for name,options,values in [('normalized_shannon_entropy',{},entropy),('D50',{},[50,200/3]),('DXX',{'percentage':75},[100,200/3])]:
+                          result=method(obj,'group',metric=name,inplace=False,**options)
+                          assert result.index.tolist()==['A','B']
+                          np.testing.assert_allclose(result.iloc[:,0].to_numpy(),values,rtol=1e-13)
+                          frames.append(result)
+                      pd.testing.assert_frame_equal(table.obs,original)
+                      method(obj,'group',inplace=True,key_added='score')
+                      ref=np.array([dict(zip(['A','B'],entropy)).get(g,np.nan) if pd.notna(g) else np.nan for g in original.group])
+                      np.testing.assert_allclose(table.obs['score'].to_numpy(dtype=float,na_value=np.nan),ref,rtol=1e-13,equal_nan=True)
+                      assert table.obs.index.equals(original.index)
+                      if mode=='mu':
+                          pd.testing.assert_series_equal(obj.obs['airr:score'],table.obs.score,check_names=False)
+                      if other is not None:pd.testing.assert_frame_equal(other.obs,original)
+                      snapshots.append(frames+[table.obs])
+                  for before,after in zip(*snapshots,strict=True):pd.testing.assert_frame_equal(before,after,check_exact=True)
+                  cases+=1
+              print('MATCH',mode,cases,'cases: custom inputs, entropy, D50, DXX and writeback')
+          print('RESULT 36 paired cases on shuffled rows and missing labels')
+          PY
+      - name: Check the merged utility and tools tests
+        if: always() && !cancelled()
+        run: |
+          set -eo pipefail
+          python -m pytest -q --tb=short src/scirpy/tests/test_tools.py src/scirpy/tests/test_util.py
+          git diff --exit-code -- src/scirpy/tl/_diversity.py
