@@ -194,6 +194,19 @@ def test_clonal_expansion_summary(adata_clonotype):
     assert res_counts.reset_index().to_dict(orient="list") == {"group": ["A", "B"], "<= 1": [0, 2], "> 1": [3, 3]}
 
 
+def test_alpha_diversity_group_order():
+    obs = pd.DataFrame(
+        {
+            "group": pd.Categorical(["B", "A", "B", "A", "A", None], categories=["B", "A", "C"]),
+            "clone_id": pd.Categorical(["ct1", "ct1", "ct2", "ct2", "ct2", "ct3"], categories=["ct2", "ct1", "ct3"]),
+        }
+    )
+    # Groups are sorted by label, even when the categorical order differs.
+    # A custom metric can also depend on the order of counts within a group.
+    result = ir.tl.alpha_diversity(_make_adata(obs), "group", metric=lambda counts: counts[0], inplace=False)
+    pdt.assert_frame_equal(result, pd.DataFrame([2, 1], index=["A", "B"]))
+
+
 @pytest.mark.extra
 def test_alpha_diversity(adata_diversity):
     # normalized_shannon_entropy by default

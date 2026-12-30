@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning][].
 
 - Add Morisita–Horn distance to `repertoire_overlap` for comparing repertoires by relative clonotype abundance.
 
+### Performance improvements
+
+- Avoid scanning all clonotype counts for each group in `tl.alpha_diversity`.
+
 ### Documentation
 
 - Move the docs to the shared scverse theme from `scverse-doc` and its sidebar layout: Getting started, Guides, Reference and Project, with new installation, quickstart and citation pages. The bibliography moves to `references.html`.
