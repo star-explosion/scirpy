@@ -1,0 +1,561 @@
+name: Verify grouped clonotype counts against the parent
+on:
+  push:
+    branches: ['verify/alpha-series-take-c4d3d9a']
+permissions:
+  contents: read
+jobs:
+  test:
+    if: github.repository == 'star-explosion/scirpy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['2.3.3', '3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      NUMBA_NUM_THREADS: 2
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: b31539bb5f909426c849ea916343b23d0c0a548d
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          enable-cache: false
+      - name: Inspect exact revision and install test dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = b31539bb5f909426c849ea916343b23d0c0a548d
+          test "$(git rev-parse HEAD^)" = c4d3d9a3f92a1a746487f3ac386b9828abf452ed
+          git log -2 --format=%H
+          git diff --stat HEAD^
+          git diff --check HEAD^ HEAD
+          uv pip install --system -e '.[diversity,parasail,rpack]' 'pytest>=9,!=9.1' 'pandas==${{ matrix.pandas }}' ruff pyarrow
+      - name: Rebuild clonotypes, compare fresh writes and verify entropy by cell
+        run: |
+          python -u - <<'PY'
+          import os, platform, subprocess, statistics, timeit, warnings
+          import numpy as np, pandas as pd, scirpy as ir, anndata as ad
+          from pathlib import Path
+          import scirpy.tl._diversity as div
+          from scirpy.tests.util import _make_adata
+          p='src/scirpy/tl/_diversity.py'
+          assert Path(div.__file__).resolve()==Path(p).resolve()
+          ns=vars(div).copy()
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+p]),'original.py','exec'),ns)
+          methods=[ns['alpha_diversity'],ir.tl.alpha_diversity]
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,ir.__version__,ad.__version__)
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          import math, time, gc, collections, mudata
+          assert methods[1] is div.alpha_diversity
+          print('ENV mudata',mudata.__version__)
+          td=Path('src/scirpy/tests/data')
+          def verify(data,tag,g):
+              multi=isinstance(data,mudata.MuData)
+              airr=data['airr'] if multi else data
+              def fetch(c):
+                  source=data.obs if c in data.obs else airr.obs
+                  return source[c].reindex(data.obs_names)
+              gr,cl=fetch(g),fetch('clone_id')
+              groups=collections.defaultdict(collections.Counter)
+              for label,clone in zip(gr,cl,strict=True):
+                  if pd.notna(label) and pd.notna(clone) and clone not in ('nan','NaN','None','','N/A'):
+                      groups[label][clone]+=1
+              assert len(groups)>1
+              def entropy(ct):
+                  if len(ct)==1:return 0.
+                  n=sum(ct.values())
+                  return -math.fsum(v/n*math.log(v/n) for v in ct.values())/math.log(len(ct))
+              expected={k:entropy(ct) for k,ct in groups.items()}
+              labels=sorted(groups)
+              want=np.array([expected.get(label,np.nan) if pd.notna(label) else np.nan for label in gr])
+              print('INPUT',tag,g,len(data.obs),len(airr.obs),len(groups),sum(map(len,groups.values())),sum(sum(c.values()) for c in groups.values()),'missing writes',np.isnan(want).sum())
+              def capture(vec):
+                  observed.append(sorted(vec.tolist()))
+                  return len(vec)
+              for f in methods:
+                  observed=[]
+                  target='airr:clone_id' if multi else 'clone_id'
+                  x=f(data,g,target_col=target,metric=capture,inplace=False)
+                  assert list(x.index)==labels and observed==[sorted(groups[k].values()) for k in labels]
+              def call(i,key):
+                  assert methods[i](data,g,key_added=key) is None
+              for met,opt in [('normalized_shannon_entropy',{}),('D50',{}),('DXX',{'percentage':37})]:
+                  a,b=[f(data,g,inplace=False,metric=met,**opt) for f in methods]
+                  pd.testing.assert_frame_equal(a,b,check_exact=True)
+                  assert list(b.index)==labels
+                  if met=='normalized_shannon_entropy':
+                      np.testing.assert_allclose(b.iloc[:,0],[expected[x] for x in labels],rtol=1e-12,atol=1e-14)
+              def inspect(key):
+                  s=airr.obs[key]
+                  ai=data.obs_names.get_indexer(airr.obs_names)
+                  assert np.all(ai>=0)
+                  np.testing.assert_allclose(np.asarray(s.astype('float64')),want[ai],rtol=1e-12,atol=1e-14,equal_nan=True)
+                  if multi:
+                      outer=data.obs['airr:'+key]
+                      np.testing.assert_allclose(np.asarray(outer.astype('float64')),want,rtol=1e-12,atol=1e-14,equal_nan=True)
+                      return (s.copy(),outer.copy())
+                  return (s.copy(),)
+              stable=None
+              times=[[],[]]
+              for r in range(-2,12):
+                  for k in ([0,1] if r%2==0 else [1,0]):
+                      key='audit_alpha'
+                      if key in airr.obs:
+                          del airr.obs[key]
+                          if multi:del data.obs['airr:'+key]
+                      start=time.perf_counter_ns()
+                      call(k,key)
+                      ms=(time.perf_counter_ns()-start)/1e6
+                      actual=inspect(key)
+                      if stable is None:stable=actual
+                      for s,x in zip(stable,actual,strict=True):
+                          pd.testing.assert_series_equal(s,x,check_exact=True)
+                      if r>=0:times[k].append(ms)
+              a,b=map(statistics.median,times)
+              print('RESULT',tag,g,'ms',round(a,4),round(b,4),'ratio',round(a/b,3),'wins',sum(x>y for x,y in zip(*times)))
+              print('CHECK',tag,g,'28 fresh writes agree; counts and entropy checked independently; D50 and DXX agree')
+          for tag,file in [('Wu','wu2020_200.h5mu'),('PBMC','10x/vdj_nextgem_hs_pbmc3_t_filtered_contig_annotations.csv.gz'),('B_cells','10x/sc5p_v2_hs_melanoma_10k_b_filtered_contig_annotations.csv.gz')]:
+              data=ir.io.read_h5mu(td/file) if tag=='Wu' else ir.io.read_10x_vdj(td/file)
+              if tag=='Wu':
+                  data.pull_obs()
+                  print('CHECK sample locations',[(name,[col for col in d.obs if 'sample' in col]) for name,d in [('global',data),('gex',data['gex']),('airr',data['airr'])]])
+                  pd.testing.assert_series_equal(data.obs['gex:sample'],data['gex'].obs['sample'].reindex(data.obs_names),check_names=False,check_dtype=False,check_categorical=False)
+              ir.tl.chain_qc(data)
+              ir.pp.ir_dist(data)
+              ir.tl.define_clonotypes(data,n_jobs=1)
+              if tag=='Wu':
+                  assert len(data.obs)==200 and len(data['airr'].obs)==150
+                  print('CHECK MuData global and AIRR rows',len(data.obs),len(data['airr'].obs),'sample sources',[k for k in list(data.obs)+list(data['airr'].obs) if 'sample' in k])
+                  verify(data,tag,'gex:sample')
+              else:
+                  data.obs['primary_v']=ir.get.airr(data,'v_call',chain='VDJ_1')
+                  verify(data,tag,'primary_v')
+              verify(data,tag,'chain_pairing')
+          PY
+      - name: Run both workflow and tools tests
+        if: always()
+        run: python -m pytest -q --tb=short src/scirpy/tests/test_workflow.py src/scirpy/tests/test_tools.py
+      - name: Lint changed modules
+        if: always()
+        run: |
+          ruff check src/scirpy/{tl/_diversity,tests/test_tools}.py
+          ruff format --check src/scirpy/{tl/_diversity,tests/test_tools}.py
+      - name: Compare ordered callback arrays, write flags, missing values and scikit-bio
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import sys,subprocess,platform,warnings,itertools
+          from pathlib import Path
+          from collections import Counter
+          import numpy as np,pandas as pd,pyarrow as pa,scirpy as ir,anndata as ad,skbio
+          import scirpy.tl._diversity as div
+          path='src/scirpy/tl/_diversity.py'
+          assert Path(div.__file__).resolve()==Path(path).resolve()
+          ns=vars(div).copy()
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+path]),'original.py','exec'),ns)
+          old=ns['alpha_diversity']
+          new=ir.tl.alpha_diversity
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,pa.__version__,skbio.__version__,ad.__version__)
+          print('ORDER old, proposed')
+          # Group labels will be sorted A,B; clone categories deliberately use z,x,y,unused.
+          raw=[('B','y'),('A','y'),('A','x'),('B','x'),('A','z'),('A','x'),('B','z'),('A','z'),('A','x'),('B','y'),('B','y'),('B','z'),('A',None),('B',None),('C',None),(None,'y')]
+          def typed(a,code,group):
+              labels=['A','B','C'] if group else ['x','y','z']
+              if code=='category' or code=='ordered':
+                  order=['B','C','A','D'] if group else ['z','x','y','w']
+                  return pd.Categorical(a,categories=order,ordered=(code=='ordered'))
+              if code in ('object','string[python]','string[pyarrow]'):
+                  return pd.array(a,dtype=code)
+              values=[None if v is None else labels.index(v)+1 for v in a]
+              if code=='datetime-tz':
+                  return pd.to_datetime(values,unit='D',utc=True).tz_convert('Europe/Zurich')
+              if code=='timedelta':
+                  return pd.to_timedelta(values,unit='D')
+              if code=='period':
+                  return pd.PeriodIndex([None if i is None else f'2025-0{i}' for i in values],freq='M')
+              if code=='UInt64':
+                  values=[None if v is None else v+2**53 for v in values]
+              return pd.array(values,dtype=code)
+          def run(fn,obs):
+              a=ad.AnnData(obs=obs.copy())
+              before=a.obs.copy()
+              calls=[]
+              def encode(v):
+                  calls.append((type(v).__name__,str(v.dtype),tuple(map(int,v)),bool(v.flags.writeable) if hasattr(v,'flags') else None))
+                  return sum((i+1)*int(c) for i,c in enumerate(v))
+              tab=fn(a,'group',metric=encode,inplace=False)
+              pd.testing.assert_frame_equal(a.obs,before,check_exact=True)
+              saved=calls[:]
+              calls.clear()
+              fn(a,'group',metric=encode,inplace=True,key_added='result')
+              assert saved==calls
+              return tab,saved,a.obs['result']
+          def diagnose(g,c,vals,tag):
+              labels,clones=zip(*vals)
+              obs=pd.DataFrame({'group':typed(labels,g,True),'clone_id':typed(clones,c,False)},index=[f'c{i}'for i in range(len(vals))])
+              result=[]
+              for fn in (old,new):
+                  try:result.append(run(fn,obs))
+                  except Exception as e:result.append((type(e).__name__,str(e)[:150]))
+              a,b=result
+              if len(a)!=3 or len(b)!=3:
+                  if a==b:stats['same_error']+=1
+                  else:
+                      stats['error_delta']+=1
+                      if stats['error_delta']<=8:print('ERROR_CHANGE',tag,g,c,repr(a)[:205],repr(b)[:205])
+                  if len(a)!=3 and stats['same_error']<=3:print('ERROR',tag,g,c,str(a)[:118])
+                  return
+              ta,ca,sa=a
+              tb,cb,sb=b
+              stats['compared']+=1
+              if [x[:3]for x in ca]!=[x[:3]for x in cb]:
+                  stats['inputs']+=1
+                  if stats['inputs']<=4:print('INPUT_CHANGE',tag,g,c,ca,cb)
+              if [x[3]for x in ca]!=[x[3]for x in cb]:
+                  stats['writable']+=1
+                  if stats['writable']<=2:print('WRITABLE',tag,g,c,ca,cb)
+              for k,fn,aa,bb in (('frame',pd.testing.assert_frame_equal,ta,tb),('series',pd.testing.assert_series_equal,sa,sb)):
+                  try:fn(aa,bb,check_exact=True,check_index_type=True)
+                  except AssertionError as e:
+                      stats[k]+=1
+                      if stats[k]<=5:print('DIFF',k,tag,g,c,str(e).replace('\n',' ')[:193])
+              if tag=='normal':
+                  stats['normal']+=1
+                  order=['z','x','y'] if c in ('ordered','category') else ['x','y','z']
+                  counts=Counter((gg,cc) for gg,cc in vals if gg and cc)
+                  expect=[tuple(counts[key,k] for k in order)for key in ('A','B')]
+                  if [x[2]for x in cb]!=expect or len(tb)!=2:
+                      stats['oracle_delta']+=1
+                      if stats['oracle_delta']<=3:print('ORACLE_CHANGE',g,c,expect,ca,cb)
+                  if g==c=='ordered' and stats['normal']<130:print('CATEGORICAL',tb.index.tolist(),cb,sb.tolist())
+          stats=Counter()
+          groups=['object','ordered','category','string[python]','string[pyarrow]','Int8','Int64','UInt64','int32[pyarrow]','Float32','datetime-tz','timedelta','period']
+          clones=['object','ordered','category','string[python]','string[pyarrow]','Int8','Int64','int32[pyarrow]']
+          for rev in (False,True):
+              for g,c in itertools.product(groups,clones):
+                  diagnose(g,c,raw[::-1] if rev else raw,'normal')
+          for g,c in itertools.product(groups,('object','category','Int64')):
+              for tag,rows in [('no_label',[(None,'x'),(None,'z')]),('no_target',[('B',None),('A',None)]),('single',[('B','z'),('A',None),('C',None)])]:
+                  diagnose(g,c,rows,tag)
+          for g in groups:
+              for token in ('nan','NaN','None','N/A',''):
+                  diagnose(g,'object',[('A','x'),('A','x'),('A',token),('B',token),('C','z')],'placeholder')
+          print('SUMMARY',dict(stats))
+          print('TOTAL',2*len(groups)*len(clones)+9*len(groups)+5*len(groups))
+          for f in ('observed_otus','shannon','simpson'):
+              for g,c in [('ordered','ordered'),('string[pyarrow]','Int64'),('datetime-tz','string[pyarrow]')]:
+                  labels,clones=zip(*raw)
+                  obs=pd.DataFrame({'group':typed(labels,g,True),'clone_id':typed(clones,c,False)},index=[f'x{i}' for i in range(len(raw))])
+                  x,y=[fn(ad.AnnData(obs=obs.copy()),'group',metric=f,inplace=False)for fn in (old,new)]
+                  pd.testing.assert_frame_equal(x,y,check_exact=True,check_index_type=True)
+                  assert len(x)==2
+              print('SKBIO',f,'matched three pairs')
+          assert stats['compared']+stats['same_error']+stats['error_delta']==390
+          assert stats['compared']==390 and stats['normal']==208
+          assert not any(stats[k] for k in ('writable','inputs','frame','series','oracle_delta','error_delta')),stats
+          PY
+          git diff --exit-code HEAD -- src CHANGELOG.md
+      - name: Compare public results, custom metric inputs and complete calls
+        run: |
+          python -u - <<'PY'
+          import os, platform, subprocess, statistics, timeit, warnings
+          import numpy as np, pandas as pd, scirpy as ir, anndata as ad
+          from pathlib import Path
+          import scirpy.tl._diversity as div
+          from scirpy.tests.util import _make_adata
+          p='src/scirpy/tl/_diversity.py'
+          assert Path(div.__file__).resolve()==Path(p).resolve()
+          ns=vars(div).copy()
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+p]),'original.py','exec'),ns)
+          methods=[ns['alpha_diversity'],ir.tl.alpha_diversity]
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,ir.__version__,ad.__version__)
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          rng=np.random.default_rng(790)
+          def check(data):
+              records=[]
+              for fn in methods:
+                  inputs=[]
+                  def record(x):
+                      inputs.append((str(x.dtype),tuple(x.tolist())))
+                      return len(x)
+                  records.append(fn(data,'group',metric=record,inplace=False))
+                  records.append(inputs)
+                  for metric in ('normalized_shannon_entropy','D50','DXX'):
+                      records.append(fn(data,'group',metric=metric,percentage=37,inplace=False))
+              for i,(x,y) in enumerate(zip(records[:5],records[5:],strict=True)):
+                  if i==1: assert x==y
+                  else: pd.testing.assert_frame_equal(x,y,check_exact=True)
+          nchecks=0
+          for n in [1,9,101,500]:
+              for kind in ('str','category','int','date','float','ordered','string'):
+                  for rep in range(3):
+                      g=rng.integers(0,8,n)
+                      if kind in ('category','ordered'): g=pd.Categorical(g,categories=list(range(9))[::-1],ordered=kind=='ordered')
+                      if kind=='date': g=pd.to_datetime(g,unit='D')
+                      if kind=='float': g=g/3
+                      if kind in ('str','string'): g=pd.array(['g'+str(i) for i in g],dtype='object' if kind=='str' else 'string')
+                      obs=pd.DataFrame(dict(group=g,clone_id=rng.choice(['a','b','c','d','nan',None],n)))
+                      if rep: obs.loc[::3,'group']=None
+                      if rep==2: obs['clone_id']=pd.Categorical(obs.clone_id,categories=['d','b','c','a','e'])
+                      obs.index=obs.index.astype(str)
+                      check(ad.AnnData(obs=obs))
+                      nchecks+=1
+          print('CONTROL',nchecks,'AnnData group and label cases, 4 metrics')
+          for mu in [False,True]:
+              data=_make_adata(pd.DataFrame(dict(group=['b','a','b','c','a',None],clone_id=['1','1','2','nan','1','2'])),mu)
+              check(data)
+              for i,fn in enumerate(methods): fn(data,'group',inplace=True,key_added='test'+str(i))
+              prefix='airr:' if mu else ''
+              pd.testing.assert_series_equal(data.obs[prefix+'test0'],data.obs[prefix+'test1'],check_names=False,check_exact=True)
+          print('CONTROL AnnData and MuData including inplace matched')
+          for n,g in [(1000,2),(30000,20),(30000,200),(30000,1000)]:
+              ids=rng.integers(0,g,n)
+              clones=rng.integers(0,500,n).astype(str)
+              for kind in ('object','category'):
+                  obs=pd.DataFrame(dict(group=pd.array(['s'+str(i) for i in ids],dtype=kind),clone_id=clones),index=np.arange(n).astype(str))
+                  data=ad.AnnData(obs=obs)
+                  def run(fn):
+                      return fn(data,'group',inplace=False)
+                  pd.testing.assert_frame_equal(*map(run,methods),check_exact=True)
+                  timings=[[],[]]
+                  for order in [(0,1),(1,0)]*4:
+                      for k in order:timings[k].append(timeit.timeit(lambda:run(methods[k]),number=1)*1000)
+                  a,b=map(statistics.median,timings)
+                  print('RESULT',kind,n,g,'ms',round(a,3),round(b,3),'ratio',round(a/b,3),'wins',sum(x>y for x,y in zip(*timings)))
+          PY
+      - name: Measure alpha diversity on stored observations and verify missing groups
+        run: |
+          python -u - <<'PY'
+          import os, platform, subprocess, statistics, timeit, warnings
+          import numpy as np, pandas as pd, scirpy as ir, anndata as ad
+          from pathlib import Path
+          import scirpy.tl._diversity as div
+          from scirpy.tests.util import _make_adata
+          p='src/scirpy/tl/_diversity.py'
+          assert Path(div.__file__).resolve()==Path(p).resolve()
+          ns=vars(div).copy()
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+p]),'original.py','exec'),ns)
+          methods=[ns['alpha_diversity'],ir.tl.alpha_diversity]
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,ir.__version__,ad.__version__)
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          rng=np.random.default_rng(790)
+          def check(data):
+              records=[]
+              for fn in methods:
+                  inputs=[]
+                  def record(x):
+                      inputs.append((str(x.dtype),tuple(x.tolist())))
+                      return len(x)
+                  records.append(fn(data,'group',metric=record,inplace=False))
+                  records.append(inputs)
+                  for metric in ('normalized_shannon_entropy','D50','DXX'):
+                      records.append(fn(data,'group',metric=metric,percentage=37,inplace=False))
+              for i,(x,y) in enumerate(zip(records[:5],records[5:],strict=True)):
+                  if i==1: assert x==y
+                  else: pd.testing.assert_frame_equal(x,y,check_exact=True)
+          import tracemalloc, gc
+          for kind in ('object','category','string','Int64'):
+              for n in (0,1,19):
+                  for col in ('group','clone_id'):
+                      obs=pd.DataFrame(dict(group=pd.array([1]*n,dtype=kind),clone_id=['x']*n))
+                      obs[col]=obs[col].mask([True]*n) if n else obs[col]
+                      obs.index=obs.index.astype(str)
+                      check(ad.AnnData(obs=obs))
+          print('CONTROL empty tables, all missing labels or groups')
+          testdir=Path('src/scirpy/tests/data')
+          def bench(tag,obs,g,t):
+              frame=obs[[g,t]].copy()
+              frame.columns=['group','clone_id']
+              frame.index=frame.index.astype(str)
+              data=ad.AnnData(obs=frame)
+              check(data)
+              def call(i):
+                  return methods[i](data,'group',inplace=False)
+              x=call(0)
+              pd.testing.assert_frame_equal(x,call(1),check_exact=True)
+              times=[[],[]]
+              for order in [(0,1),(1,0)]*6:
+                  for i in order:times[i].append(timeit.timeit(lambda:call(i),number=3)*1000/3)
+              a,b=map(statistics.median,times)
+              peaks=[]
+              for i in range(2):
+                  gc.collect()
+                  tracemalloc.start()
+                  call(i)
+                  peaks.append(tracemalloc.get_traced_memory()[1])
+                  tracemalloc.stop()
+              print('RESULT',tag,g,t,str(frame.group.dtype),len(frame),len(x),'ms',round(a,4),round(b,4),'ratio',round(a/b,3),'wins',sum(x>y for x,y in zip(*times)),'peak B',peaks)
+          for path in sorted((testdir/'test_workflow').glob('*.pd'+pd.__version__[0]+'.pkl.gz')):
+              obs=pd.read_pickle(path)
+              print('INPUT',path.name,len(obs),list(obs.columns)[:24])
+              target=next((k for k in ('clone_id','clonotype','cc_aa_alignment','cc_aa_identity','cc_aa_alignment_same_v') if k in obs),None)
+              if target is not None:
+                  for g in ('patient','sample','source','tissue','cell_type','chain_pairing','receptor_subtype'):
+                      if g in obs and obs[g].nunique()>1:bench(path.name,obs,g,target)
+          path=testdir/'wu2020_200_v0_11.h5ad'
+          data=ad.read_h5ad(path,backed='r')
+          obs=data.obs
+          print('INPUT',path.name,len(obs),list(obs.columns)[:32])
+          if 'clone_id' in obs:
+              for g in ('patient','sample','source','tissue','cell_type','chain_pairing','receptor_subtype'):
+                  if g in obs and obs[g].nunique()>1:bench(path.name,obs,g,'clone_id')
+          data.file.close()
+          for path in sorted((testdir/'10x').glob('*.csv.gz')):
+              obs=pd.read_csv(path)
+              print('INPUT',path.name,len(obs),list(obs.columns))
+              if 'raw_clonotype_id' in obs:
+                  for g in ('chain','v_gene'):
+                      if g in obs and obs[g].nunique()>1:bench('raw rows '+path.name,obs,g,'raw_clonotype_id')
+          PY
+      - name: Run regression test against the parent
+        if: always()
+        run: |
+          git restore --source=HEAD^ -- src/scirpy/tl/_diversity.py
+          python -m pytest -q --tb=short src/scirpy/tests/test_tools.py -k alpha_diversity
+  integration:
+    if: github.repository == 'star-explosion/scirpy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      NUMBA_NUM_THREADS: 2
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: b31539bb5f909426c849ea916343b23d0c0a548d
+          fetch-depth: 60
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          enable-cache: false
+      - name: Verify distinct revisions and test candidate plus two peer changes in all orders
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = b31539bb5f909426c849ea916343b23d0c0a548d
+          test "$(git rev-parse HEAD^)" = c4d3d9a3f92a1a746487f3ac386b9828abf452ed
+          git diff --check HEAD^ HEAD
+          git fetch --no-tags --depth=60 https://github.com/scverse/scirpy.git refs/pull/786/head:refs/check/786 refs/pull/790/head:refs/check/790 refs/pull/714/head:refs/check/714
+          git config user.name "Local integration check"
+          git config user.email "check@example.invalid"
+          python -u - <<'PY'
+          import subprocess as sp,itertools
+          def git(*args):
+              return sp.check_output(['git',*args],text=True).strip()
+          head=git('rev-parse','HEAD')
+          base=git('rev-parse','HEAD^')
+          edits={'candidate':head,'786':'9ed326b0b5a801d49e83d702eed52cc3f797cf2a','790':'a05e14571f34ab2175568cac3207eada49900148'}
+          for k,ref in edits.items():
+              assert git('rev-parse',ref+'^')==base
+              if k!='candidate':
+                  assert git('rev-parse','refs/check/'+k)==ref
+              print('INPUT',k,ref)
+          old=git('rev-parse','refs/check/714')
+          assert old=='9d73999a305bc6d82ffe5a9c4602185da2840bb9'
+          assert git('merge-base',head,old)=='998c66a4338f4a5413d5e03dbc46d0dc048db574'
+          for label,left in [('main',base),('candidate',head)]:
+              p=sp.run(['git','merge-tree','--write-tree','--name-only',left,old],capture_output=True,text=True)
+              assert p.returncode in (0,1),p.stderr
+              conflicts=p.stdout.partition('\n')[2].split('\n\n')[0].splitlines() if p.returncode else []
+              print('CONTROL #714',label,'conflict paths',conflicts)
+          results=set()
+          for x,y,z in itertools.permutations(edits):
+              first=git('merge-tree','--write-tree',edits[x],edits[y])
+              combined=git('commit-tree',first,'-p',edits[x],'-p',edits[y],'-m','Local comparison only')
+              tree=git('merge-tree','--write-tree',combined,edits[z])
+              print('MATCH',x,y,z,tree)
+              results.add(tree)
+          assert len(results)==1
+          merged=results.pop()
+          assert git('rev-parse',merged+':src/scirpy/tl/_diversity.py')==git('rev-parse','HEAD:src/scirpy/tl/_diversity.py')
+          git('restore','--source='+merged,'--staged','--worktree','--','.')
+          assert git('write-tree')==merged
+          PY
+          git diff --stat --cached
+      - name: Install the joint test dependencies
+        run: |
+          uv pip install --system -e '.[diversity,parasail,rpack,spatial]' 'pytest>=9,!=9.1'
+          uv pip check --system
+      - name: Check ordered groups, metric inputs and in-place writes across containers
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import importlib.metadata as meta, itertools, math, subprocess
+          import numpy as np, pandas as pd, anndata as ad, mudata as md
+          import scirpy as ir, scirpy.tl._diversity as div
+          from spatialdata import SpatialData
+          from scirpy.util import DataHandler
+          path='src/scirpy/tl/_diversity.py'
+          assert Path(div.__file__).resolve()==Path(path).resolve()
+          ns=vars(div).copy()
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+path]),'original.py','exec'),ns)
+          print('ENV', {p:meta.version(p) for p in ['pandas','anndata','mudata','spatialdata','scirpy','numpy']})
+          groups=['B','A','B','A','A',None,'D','B','B','B','A','D']
+          ids=['x','y','y','x','x','z',None,'z','z','y','N/A','']
+          index=[f'row{(i*7)%13}' for i in range(len(ids))]
+          expected=[[2,1],[1,2,2]]
+          entropy=[-sum((i/sum(v))*math.log(i/sum(v)) for i in v)/math.log(len(v)) for v in expected]
+          def make(mode,typ,seed):
+              labels=pd.Categorical(groups,categories=list('DBCA')) if typ=='category' else pd.array(groups,dtype=typ)
+              frame=pd.DataFrame({'group':labels,'clone_id':ids},index=index).sample(frac=1,random_state=seed)
+              table=ad.AnnData(obs=frame.copy())
+              if mode=='ann':return table,table,None
+              if mode=='mu':
+                  data=md.MuData({'airr':table})
+                  return data,data['airr'],None
+              key='adata' if mode=='spatial' else 'query'
+              other=ad.AnnData(obs=frame.copy())
+              data=SpatialData(tables={key:table,'untouched':other})
+              return (data if mode=='spatial' else DataHandler(data,table_key=key)),data.tables[key],data.tables['untouched']
+          for mode in ['ann','mu','spatial','named']:
+              cases=0
+              for typ,seed in itertools.product(['category','object','string'],[17,29,73]):
+                  snapshots=[]
+                  for method in (ns['alpha_diversity'],ir.tl.alpha_diversity):
+                      obj,table,other=make(mode,typ,seed)
+                      original=table.obs.copy(deep=True)
+                      seen=[]
+                      def metric(a):
+                          seen.append(a.tolist())
+                          return a[0]
+                      stat=method(obj,'group',metric=metric,inplace=False)
+                      assert stat.index.tolist()==['A','B'] and seen==expected,(typ,seed,stat,seen)
+                      assert stat.iloc[:,0].tolist()==[2,1]
+                      frames=[stat]
+                      for name,options,values in [('normalized_shannon_entropy',{},entropy),('D50',{},[50,200/3]),('DXX',{'percentage':75},[100,200/3])]:
+                          result=method(obj,'group',metric=name,inplace=False,**options)
+                          assert result.index.tolist()==['A','B']
+                          np.testing.assert_allclose(result.iloc[:,0].to_numpy(),values,rtol=1e-13)
+                          frames.append(result)
+                      pd.testing.assert_frame_equal(table.obs,original)
+                      method(obj,'group',inplace=True,key_added='score')
+                      ref=np.array([dict(zip(['A','B'],entropy)).get(g,np.nan) if pd.notna(g) else np.nan for g in original.group])
+                      np.testing.assert_allclose(table.obs['score'].to_numpy(dtype=float,na_value=np.nan),ref,rtol=1e-13,equal_nan=True)
+                      assert table.obs.index.equals(original.index)
+                      if mode=='mu':
+                          pd.testing.assert_series_equal(obj.obs['airr:score'],table.obs.score,check_names=False)
+                      if other is not None:pd.testing.assert_frame_equal(other.obs,original)
+                      snapshots.append(frames+[table.obs])
+                  for before,after in zip(*snapshots,strict=True):pd.testing.assert_frame_equal(before,after,check_exact=True)
+                  cases+=1
+              print('MATCH',mode,cases,'cases: custom inputs, entropy, D50, DXX and writeback')
+          print('RESULT 36 paired cases on shuffled rows and missing labels')
+          PY
+      - name: Check the merged utility and tools tests
+        if: always() && !cancelled()
+        run: |
+          set -eo pipefail
+          python -m pytest -q --tb=short src/scirpy/tests/test_tools.py src/scirpy/tests/test_util.py
+          git diff --exit-code -- src/scirpy/tl/_diversity.py
