@@ -1,0 +1,154 @@
+name: Compare alpha diversity with nullable, categorical and time labels
+on:
+  push:
+    branches: ['verify/alpha-order-81c2f70']
+permissions:
+  contents: read
+jobs:
+  test:
+    if: github.repository == 'star-explosion/scirpy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['2.3.3', '3.1.2']
+    env:
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+      NUMBA_NUM_THREADS: 2
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 81c2f704120924a767c99cf82a4f131f0eafc3fb
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          enable-cache: false
+      - name: Inspect exact revision and install test dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = 81c2f704120924a767c99cf82a4f131f0eafc3fb
+          test "$(git rev-parse HEAD^)" = c4d3d9a3f92a1a746487f3ac386b9828abf452ed
+          git log -2 --format=%H
+          git diff --stat HEAD^
+          git diff --check HEAD^ HEAD
+          uv pip install --system -e '.[diversity,parasail,rpack]' 'pytest>=9,!=9.1' 'pandas==${{ matrix.pandas }}' ruff pyarrow
+      - name: Compare tables, aligned writes and ordered inputs to custom and scikit-bio metrics
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import sys,subprocess,platform,warnings,itertools
+          from pathlib import Path
+          from collections import Counter
+          import numpy as np,pandas as pd,pyarrow as pa,scirpy as ir,anndata as ad,skbio
+          import scirpy.tl._diversity as div
+          path='src/scirpy/tl/_diversity.py'
+          assert Path(div.__file__).resolve()==Path(path).resolve()
+          ns=vars(div).copy()
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+path]),'original.py','exec'),ns)
+          old=ns['alpha_diversity']
+          new=ir.tl.alpha_diversity
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,pa.__version__,skbio.__version__,ad.__version__)
+          print('ORDER old, proposed')
+          # Group labels will be sorted A,B; clone categories deliberately use z,x,y,unused.
+          raw=[('B','y'),('A','y'),('A','x'),('B','x'),('A','z'),('A','x'),('B','z'),('A','z'),('A','x'),('B','y'),('B','y'),('B','z'),('A',None),('B',None),('C',None),(None,'y')]
+          def typed(a,code,group):
+              labels=['A','B','C'] if group else ['x','y','z']
+              values=[None if v is None else labels.index(v)+1 for v in a]
+              if code=='category' or code=='ordered':
+                  order=['B','C','A','D'] if group else ['z','x','y','w']
+                  return pd.Categorical(a,categories=order,ordered=(code=='ordered'))
+              if code in ('object','string[python]','string[pyarrow]'):
+                  return pd.array(a,dtype=code)
+              if code=='datetime-tz':
+                  return pd.to_datetime(values,unit='D',utc=True).tz_convert('Europe/Zurich')
+              if code=='timedelta':
+                  return pd.to_timedelta(values,unit='D')
+              if code=='period':
+                  return pd.PeriodIndex([None if i is None else f'2025-0{i}' for i in values],freq='M')
+              if code=='UInt64':
+                  values=[None if v is None else v+2**53 for v in values]
+              return pd.array(values,dtype=code)
+          def run(fn,obs):
+              a=ad.AnnData(obs=obs.copy())
+              before=a.obs.copy()
+              calls=[]
+              def encode(v):
+                  calls.append((type(v).__name__,str(v.dtype),tuple(map(int,v)),bool(v.flags.writeable) if hasattr(v,'flags') else None))
+                  return sum((i+1)*int(c) for i,c in enumerate(v))
+              tab=fn(a,'group',metric=encode,inplace=False)
+              pd.testing.assert_frame_equal(a.obs,before,check_exact=True)
+              saved=calls[:]
+              calls.clear()
+              fn(a,'group',metric=encode,inplace=True,key_added='result')
+              assert saved==calls
+              return tab,saved,a.obs['result']
+          def diagnose(g,c,vals,tag):
+              labels,clones=zip(*vals)
+              obs=pd.DataFrame({'group':typed(labels,g,True),'clone_id':typed(clones,c,False)},index=[f'c{i}'for i in range(len(vals))])
+              result=[]
+              for fn in (old,new):
+                  try:result.append(run(fn,obs))
+                  except Exception as e:result.append((type(e).__name__,str(e)[:150]))
+              a,b=result
+              if len(a)!=3 or len(b)!=3:
+                  if a==b:stats['same_error']+=1
+                  else:
+                      stats['error_delta']+=1
+                      if stats['error_delta']<=8:print('ERROR_CHANGE',tag,g,c,repr(a)[:205],repr(b)[:205])
+                  if len(a)!=3 and stats['same_error']<=3:print('ERROR',tag,g,c,str(a)[:118])
+                  return
+              ta,ca,sa=a
+              tb,cb,sb=b
+              stats['compared']+=1
+              if [x[:3]for x in ca]!=[x[:3]for x in cb]:
+                  stats['inputs']+=1
+                  if stats['inputs']<=4:print('INPUT_CHANGE',tag,g,c,ca,cb)
+              if [x[3]for x in ca]!=[x[3]for x in cb]:
+                  stats['writable']+=1
+                  if stats['writable']<=2:print('WRITABLE',tag,g,c,ca,cb)
+              for k,fn,aa,bb in (('frame',pd.testing.assert_frame_equal,ta,tb),('series',pd.testing.assert_series_equal,sa,sb)):
+                  try:fn(aa,bb,check_exact=True,check_index_type=True)
+                  except AssertionError as e:
+                      stats[k]+=1
+                      if stats[k]<=5:print('DIFF',k,tag,g,c,str(e).replace('\n',' ')[:193])
+              if tag=='normal':
+                  stats['normal']+=1
+                  order=['z','x','y'] if c in ('ordered','category') else ['x','y','z']
+                  counts=Counter((gg,cc) for gg,cc in vals if gg and cc)
+                  expect=[tuple(counts[key,k] for k in order)for key in ('A','B')]
+                  if [x[2]for x in cb]!=expect or len(tb)!=2:
+                      stats['oracle_delta']+=1
+                      if stats['oracle_delta']<=3:print('ORACLE_CHANGE',g,c,expect,ca,cb)
+                  if g==c=='ordered' and stats['normal']<130:print('CATEGORICAL',tb.index.tolist(),cb,sb.tolist())
+          stats=Counter()
+          groups=['object','ordered','category','string[python]','string[pyarrow]','Int8','Int64','UInt64','int32[pyarrow]','Float32','datetime-tz','timedelta','period']
+          clones=['object','ordered','category','string[python]','string[pyarrow]','Int8','Int64','int32[pyarrow]']
+          for rev in (False,True):
+              for g,c in itertools.product(groups,clones):
+                  diagnose(g,c,raw[::-1] if rev else raw,'normal')
+          for g,c in itertools.product(groups,('object','category','Int64')):
+              for tag,rows in [('no_label',[(None,'x'),(None,'z')]),('no_target',[('B',None),('A',None)]),('single',[('B','z'),('A',None),('C',None)])]:
+                  diagnose(g,c,rows,tag)
+          for g in groups:
+              for token in ('nan','NaN','None','N/A',''):
+                  diagnose(g,'object',[('A','x'),('A','x'),('A',token),('B',token),('C','z')],'placeholder')
+          print('SUMMARY',dict(stats))
+          print('TOTAL',2*len(groups)*len(clones)+9*len(groups)+5*len(groups))
+          for f in ('observed_otus','shannon','simpson'):
+              for g,c in [('ordered','ordered'),('string[pyarrow]','Int64'),('datetime-tz','string[pyarrow]')]:
+                  labels,clones=zip(*raw)
+                  obs=pd.DataFrame({'group':typed(labels,g,True),'clone_id':typed(clones,c,False)},index=[f'x{i}' for i in range(len(raw))])
+                  x,y=[fn(ad.AnnData(obs=obs.copy()),'group',metric=f,inplace=False)for fn in (old,new)]
+                  pd.testing.assert_frame_equal(x,y,check_exact=True,check_index_type=True)
+                  assert len(x)==2
+              print('SKBIO',f,'matched three pairs')
+          assert stats['compared']+stats['same_error']+stats['error_delta']==390
+          assert not any(stats[k] for k in ('inputs','frame','series','oracle_delta','error_delta')),stats
+          PY
+          git diff --exit-code HEAD -- src CHANGELOG.md
